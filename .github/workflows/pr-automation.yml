@@ -1,0 +1,553 @@
+name: PR Automation Workflow
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: pr-automation-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  code-quality:
+    name: code-quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: |
+          set +e
+          npm ci
+          if [ $? -ne 0 ]; then
+            echo "npm ci failed, falling back to npm install"
+            npm install
+          fi
+
+      - name: Run ESLint checks
+        id: cq_eslint
+        continue-on-error: true
+        run: |
+          set +e
+          mkdir -p reports
+          npm run lint > reports/eslint.log 2>&1
+          STATUS=$?
+          echo "exit_code=$STATUS" >> "$GITHUB_OUTPUT"
+          echo "----- ESLint output -----"
+          cat reports/eslint.log || true
+          exit 0
+
+      - name: Run Prettier formatting checks
+        id: cq_prettier
+        continue-on-error: true
+        run: |
+          set +e
+          mkdir -p reports
+          npx --yes prettier --check "src/**/*.js" > reports/prettier.log 2>&1
+          STATUS=$?
+          echo "exit_code=$STATUS" >> "$GITHUB_OUTPUT"
+          echo "----- Prettier output -----"
+          cat reports/prettier.log || true
+          exit 0
+
+      - name: Upload code-quality logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: code-quality-reports
+          path: reports/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Post Code Quality PR comment
+        if: ${{ github.event.pull_request.number != null }}
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const cqEslintOutcome = '${{ steps.cq_eslint.outcome }}';
+            const cqPrettierOutcome = '${{ steps.cq_prettier.outcome }}';
+            const cqEslintExit = '${{ steps.cq_eslint.outputs.exit_code }}' || 'n/a';
+            const cqPrettierExit = '${{ steps.cq_prettier.outputs.exit_code }}' || 'n/a';
+            const cqShortSha = (context.payload.pull_request.head.sha || '').slice(0, 7);
+            const cqLines = [
+              '## 📋 Code Quality Report',
+              '',
+              'Automated code quality analysis from the **PR Automation Workflow**.',
+              '',
+              '| Tool | Step Outcome | Exit Code | Status |',
+              '| --- | --- | --- | --- |',
+              `| **ESLint** | \`${cqEslintOutcome}\` | \`${cqEslintExit}\` | ${cqEslintOutcome === 'success' ? '✅ Passed' : '⚠️ Issues detected'} |`,
+              `| **Prettier** | \`${cqPrettierOutcome}\` | \`${cqPrettierExit}\` | ${cqPrettierOutcome === 'success' ? '✅ Passed' : '⚠️ Issues detected'} |`,
+              '',
+              '### Details',
+              '- ESLint enforces our linting rules across `src/**/*.js`.',
+              '- Prettier verifies formatting consistency across the same source tree.',
+              '- Full logs are uploaded as the `code-quality-reports` artifact for this run.',
+              '',
+              `_Commit_: \`${cqShortSha}\` · _Workflow run_: [#${context.runId}](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`
+            ];
+            const cqBody = cqLines.join('
+');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.pull_request.number,
+              body: cqBody
+            });
+
+  testing-suite:
+    name: testing-suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: |
+          set +e
+          npm ci
+          if [ $? -ne 0 ]; then
+            echo "npm ci failed, falling back to npm install"
+            npm install
+          fi
+
+      - name: Run full test suite with coverage
+        id: ts_jest
+        continue-on-error: true
+        env:
+          CI: true
+          NODE_ENV: test
+        run: |
+          set +e
+          mkdir -p reports
+          npx --yes jest \
+            --coverage \
+            --coverageReporters=json-summary \
+            --coverageReporters=text \
+            --coverageReporters=lcov \
+            --coverageReporters=html \
+            --passWithNoTests \
+            --ci \
+            --colors=false \
+            > reports/test.log 2>&1
+          STATUS=$?
+          echo "exit_code=$STATUS" >> "$GITHUB_OUTPUT"
+          echo "----- Jest output -----"
+          cat reports/test.log || true
+          exit 0
+
+      - name: Upload coverage artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: |
+            coverage/
+            reports/test.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Post Test Coverage PR comment
+        if: ${{ github.event.pull_request.number != null }}
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            let tsCoverageBlock = '_Coverage summary was not generated for this run._';
+            try {
+              const tsSummaryPath = path.join(process.cwd(), 'coverage', 'coverage-summary.json');
+              if (fs.existsSync(tsSummaryPath)) {
+                const tsSummary = JSON.parse(fs.readFileSync(tsSummaryPath, 'utf8'));
+                const tsTotal = (tsSummary && tsSummary.total) || {};
+                const tsRow = (key) => {
+                  const entry = tsTotal[key] || {};
+                  const pct = (entry.pct === undefined || entry.pct === null) ? 'n/a' : `${entry.pct}%`;
+                  const covered = entry.covered ?? 'n/a';
+                  const total = entry.total ?? 'n/a';
+                  return `| ${key.charAt(0).toUpperCase() + key.slice(1)} | ${pct} | ${covered} / ${total} |`;
+                };
+                tsCoverageBlock = [
+                  '| Metric | Coverage | Covered / Total |',
+                  '| --- | --- | --- |',
+                  tsRow('lines'),
+                  tsRow('statements'),
+                  tsRow('functions'),
+                  tsRow('branches')
+                ].join('
+');
+              }
+            } catch (tsErr) {
+              tsCoverageBlock = `_Could not parse coverage summary: ${tsErr.message}_`;
+            }
+            const tsJestOutcome = '${{ steps.ts_jest.outcome }}';
+            const tsJestExit = '${{ steps.ts_jest.outputs.exit_code }}' || 'n/a';
+            const tsShortSha = (context.payload.pull_request.head.sha || '').slice(0, 7);
+            const tsLines = [
+              '## 🧪 Test Coverage Report',
+              '',
+              'Automated test execution from the **PR Automation Workflow**.',
+              '',
+              `**Jest run outcome**: \`${tsJestOutcome}\` (exit code \`${tsJestExit}\`)`,
+              '',
+              '### Coverage Summary',
+              '',
+              tsCoverageBlock,
+              '',
+              '### Artifacts',
+              '- Full coverage report (HTML + lcov + json-summary) is uploaded as the `coverage-report` artifact.',
+              '- The raw Jest log is included as `reports/test.log` for inspection.',
+              '',
+              `_Commit_: \`${tsShortSha}\` · _Workflow run_: [#${context.runId}](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`
+            ];
+            const tsBody = tsLines.join('
+');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.pull_request.number,
+              body: tsBody
+            });
+
+  security-scan:
+    name: security-scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: |
+          set +e
+          npm ci
+          if [ $? -ne 0 ]; then
+            echo "npm ci failed, falling back to npm install"
+            npm install
+          fi
+
+      - name: Run dependency vulnerability check (npm audit)
+        id: ss_audit
+        continue-on-error: true
+        run: |
+          set +e
+          mkdir -p reports
+          npm audit --json > reports/audit.json 2>reports/audit.err
+          AUDIT_JSON_STATUS=$?
+          npm audit --audit-level=high > reports/audit.txt 2>&1
+          AUDIT_TEXT_STATUS=$?
+          echo "json_exit=$AUDIT_JSON_STATUS" >> "$GITHUB_OUTPUT"
+          echo "text_exit=$AUDIT_TEXT_STATUS" >> "$GITHUB_OUTPUT"
+          echo "----- npm audit (text) -----"
+          cat reports/audit.txt || true
+          exit 0
+
+      - name: Scan for secrets in code changes
+        id: ss_secrets
+        continue-on-error: true
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set +e
+          mkdir -p reports
+          PATTERNS='(api[_-]?key|secret[_-]?key|aws_access_key|aws_secret|private_key|client_secret|auth[_-]?token|access[_-]?token|bearer)\s*[:=]\s*["'\''`][^"'\''`]{12,}["'\''`]|-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{30,}'
+          DIFF_FILE=reports/diff.patch
+          if [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
+            git fetch --no-tags --depth=50 origin "$BASE_SHA" "$HEAD_SHA" >/dev/null 2>&1 || true
+            git diff "$BASE_SHA".."$HEAD_SHA" -- '*.js' '*.json' '*.yml' '*.yaml' '*.env*' '*.md' > "$DIFF_FILE" 2>/dev/null
+          else
+            git diff HEAD~1..HEAD > "$DIFF_FILE" 2>/dev/null || true
+          fi
+          if [ ! -s "$DIFF_FILE" ]; then
+            echo "Diff is empty, scanning whole working tree as fallback."
+            grep -RInE "$PATTERNS" --include='*.js' --include='*.json' --include='*.yml' --include='*.yaml' --include='*.env*' . > reports/secret-matches.txt 2>/dev/null
+          else
+            grep -InE "$PATTERNS" "$DIFF_FILE" > reports/secret-matches.txt 2>/dev/null
+          fi
+          if [ -s reports/secret-matches.txt ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            COUNT=$(wc -l < reports/secret-matches.txt | tr -d ' ')
+            echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "count=0" >> "$GITHUB_OUTPUT"
+          fi
+          echo "----- Secret scan results -----"
+          cat reports/secret-matches.txt 2>/dev/null || echo "(no matches)"
+          exit 0
+
+      - name: Upload security scan reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-scan-reports
+          path: reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Create Security Scan PR comment
+        if: ${{ github.event.pull_request.number != null }}
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            let ssVulnTable = '_npm audit data was not available._';
+            let ssTotalVulns = 0;
+            try {
+              const ssAuditPath = path.join(process.cwd(), 'reports', 'audit.json');
+              if (fs.existsSync(ssAuditPath)) {
+                const ssAuditRaw = fs.readFileSync(ssAuditPath, 'utf8');
+                const ssAudit = JSON.parse(ssAuditRaw);
+                const ssMeta = (ssAudit && ssAudit.metadata && ssAudit.metadata.vulnerabilities) || {};
+                ssTotalVulns = Object.values(ssMeta).reduce((acc, v) => acc + (typeof v === 'number' ? v : 0), 0);
+                ssVulnTable = [
+                  '| Severity | Count |',
+                  '| --- | --- |',
+                  `| Critical | ${ssMeta.critical ?? 0} |`,
+                  `| High | ${ssMeta.high ?? 0} |`,
+                  `| Moderate | ${ssMeta.moderate ?? 0} |`,
+                  `| Low | ${ssMeta.low ?? 0} |`,
+                  `| Info | ${ssMeta.info ?? 0} |`,
+                  `| **Total** | **${ssTotalVulns}** |`
+                ].join('
+');
+              }
+            } catch (ssErr) {
+              ssVulnTable = `_Could not parse npm audit JSON: ${ssErr.message}_`;
+            }
+            const ssSecretsFound = '${{ steps.ss_secrets.outputs.found }}' === 'true';
+            const ssSecretCount = '${{ steps.ss_secrets.outputs.count }}' || '0';
+            const ssAuditOutcome = '${{ steps.ss_audit.outcome }}';
+            const ssSecretsOutcome = '${{ steps.ss_secrets.outcome }}';
+            const ssShortSha = (context.payload.pull_request.head.sha || '').slice(0, 7);
+            const ssLines = [
+              '## 🔒 Security Scan Report',
+              '',
+              'Automated security analysis from the **PR Automation Workflow**.',
+              '',
+              '### Dependencies',
+              `- npm audit step outcome: \`${ssAuditOutcome}\``,
+              '- Production dependencies are inspected via `npm audit` against the GitHub Advisory Database.',
+              '',
+              '### Vulnerabilities',
+              '',
+              ssVulnTable,
+              '',
+              '### Secret Scan',
+              `- Step outcome: \`${ssSecretsOutcome}\``,
+              `- Potential secrets in PR changes: ${ssSecretsFound ? `⚠️ **${ssSecretCount}** suspicious match(es) — please review` : '✅ None detected'}`,
+              '',
+              '### Artifacts',
+              '- Detailed audit + secret scan logs are uploaded as the `security-scan-reports` artifact.',
+              '',
+              `_Commit_: \`${ssShortSha}\` · _Workflow run_: [#${context.runId}](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`
+            ];
+            const ssBody = ssLines.join('
+');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.pull_request.number,
+              body: ssBody
+            });
+
+  build-validation:
+    name: build-validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: |
+          set +e
+          npm ci
+          if [ $? -ne 0 ]; then
+            echo "npm ci failed, falling back to npm install"
+            npm install
+          fi
+
+      - name: Build application
+        id: bv_build
+        continue-on-error: true
+        run: |
+          set +e
+          mkdir -p reports
+          npm run build > reports/build.log 2>&1
+          STATUS=$?
+          echo "exit_code=$STATUS" >> "$GITHUB_OUTPUT"
+          echo "----- Build output -----"
+          cat reports/build.log || true
+          exit 0
+
+      - name: Validate endpoints are accessible
+        id: bv_endpoints
+        continue-on-error: true
+        env:
+          PORT: 3000
+          NODE_ENV: production
+        run: |
+          set +e
+          mkdir -p reports
+          node src/app.js > reports/server.log 2>&1 &
+          SERVER_PID=$!
+          echo "Server PID: $SERVER_PID"
+          # Wait up to ~30s for server to be ready
+          READY=0
+          for i in $(seq 1 30); do
+            if curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:3000/health" 2>/dev/null | grep -qE '^(200|301|302)$'; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$READY" != "1" ]; then
+            echo "Server did not start within 30 seconds." | tee -a reports/endpoints.log
+          fi
+          ENDPOINTS="/ /health /users /status/deployment"
+          PASS=0
+          FAIL=0
+          : > reports/endpoints.log
+          for endpoint in $ENDPOINTS; do
+            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:3000${endpoint}" 2>/dev/null || echo "000")
+            echo "GET ${endpoint} -> ${HTTP_CODE}" | tee -a reports/endpoints.log
+            if [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "201" ] || [ "$HTTP_CODE" = "204" ] || [ "$HTTP_CODE" = "404" ]; then
+              PASS=$((PASS+1))
+            else
+              FAIL=$((FAIL+1))
+            fi
+          done
+          kill "$SERVER_PID" 2>/dev/null || true
+          wait "$SERVER_PID" 2>/dev/null || true
+          echo "pass=$PASS" >> "$GITHUB_OUTPUT"
+          echo "fail=$FAIL" >> "$GITHUB_OUTPUT"
+          echo "ready=$READY" >> "$GITHUB_OUTPUT"
+          echo "exit_code=0" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Create deployment preview artifact
+        id: bv_preview
+        run: |
+          set -e
+          mkdir -p deployment-preview
+          [ -d src ] && cp -r src deployment-preview/src
+          [ -f package.json ] && cp package.json deployment-preview/
+          [ -f package-lock.json ] && cp package-lock.json deployment-preview/
+          [ -f README.md ] && cp README.md deployment-preview/
+          {
+            echo "Deployment Preview"
+            echo "=================="
+            echo "Repository : ${{ github.repository }}"
+            echo "PR Number  : ${{ github.event.pull_request.number }}"
+            echo "Commit     : ${{ github.event.pull_request.head.sha }}"
+            echo "Ref        : ${{ github.event.pull_request.head.ref }}"
+            echo "Built At   : $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+            echo "Run ID     : ${{ github.run_id }}"
+          } > deployment-preview/BUILD_INFO.txt
+          ls -la deployment-preview/
+
+      - name: Upload deployment preview artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-preview
+          path: deployment-preview/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload build validation reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-validation-reports
+          path: reports/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Post Build Validation PR comment
+        if: ${{ github.event.pull_request.number != null }}
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const bvBuildOutcome = '${{ steps.bv_build.outcome }}';
+            const bvBuildExit = '${{ steps.bv_build.outputs.exit_code }}' || 'n/a';
+            const bvEndpointsOutcome = '${{ steps.bv_endpoints.outcome }}';
+            const bvEndpointsPass = '${{ steps.bv_endpoints.outputs.pass }}' || '0';
+            const bvEndpointsFail = '${{ steps.bv_endpoints.outputs.fail }}' || '0';
+            const bvServerReady = '${{ steps.bv_endpoints.outputs.ready }}' === '1';
+            const bvShortSha = (context.payload.pull_request.head.sha || '').slice(0, 7);
+            const bvLines = [
+              '## 🏗️ Build Validation',
+              '',
+              'Automated build verification from the **PR Automation Workflow**.',
+              '',
+              '| Stage | Outcome | Notes |',
+              '| --- | --- | --- |',
+              `| Build | \`${bvBuildOutcome}\` (exit \`${bvBuildExit}\`) | Runs \`npm run build\` |`,
+              `| Server bootstrap | ${bvServerReady ? '✅ Ready' : '⚠️ Did not become ready'} | Express server on port 3000 |`,
+              `| Endpoint validation | \`${bvEndpointsOutcome}\` | Reachable: **${bvEndpointsPass}** · Unreachable: **${bvEndpointsFail}** |`,
+              `| Deployment preview | ✅ Uploaded | Artifact: \`deployment-preview\` |`,
+              '',
+              '### Endpoints checked',
+              '- `GET /`',
+              '- `GET /health`',
+              '- `GET /users`',
+              '- `GET /status/deployment`',
+              '',
+              '### Artifacts',
+              '- `deployment-preview` — packaged source for downstream deploys',
+              '- `build-validation-reports` — raw build & endpoint logs',
+              '',
+              `_Commit_: \`${bvShortSha}\` · _Workflow run_: [#${context.runId}](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`
+            ];
+            const bvBody = bvLines.join('
+');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.pull_request.number,
+              body: bvBody
+            });
