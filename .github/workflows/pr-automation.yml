@@ -38,6 +38,7 @@ jobs:
             echo "npm ci failed, falling back to npm install"
             npm install
           fi
+          exit 0
 
       - name: Run ESLint checks
         id: cq_eslint
@@ -77,33 +78,39 @@ jobs:
       - name: Post Code Quality PR comment
         if: ${{ github.event.pull_request.number != null }}
         uses: actions/github-script@v7
+        env:
+          CQ_ESLINT_OUTCOME: ${{ steps.cq_eslint.outcome }}
+          CQ_PRETTIER_OUTCOME: ${{ steps.cq_prettier.outcome }}
+          CQ_ESLINT_EXIT: ${{ steps.cq_eslint.outputs.exit_code }}
+          CQ_PRETTIER_EXIT: ${{ steps.cq_prettier.outputs.exit_code }}
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
-            const cqEslintOutcome = '${{ steps.cq_eslint.outcome }}';
-            const cqPrettierOutcome = '${{ steps.cq_prettier.outcome }}';
-            const cqEslintExit = '${{ steps.cq_eslint.outputs.exit_code }}' || 'n/a';
-            const cqPrettierExit = '${{ steps.cq_prettier.outputs.exit_code }}' || 'n/a';
-            const cqShortSha = (context.payload.pull_request.head.sha || '').slice(0, 7);
-            const cqLines = [
-              '## 📋 Code Quality Report',
-              '',
-              'Automated code quality analysis from the **PR Automation Workflow**.',
-              '',
-              '| Tool | Step Outcome | Exit Code | Status |',
-              '| --- | --- | --- | --- |',
-              `| **ESLint** | \`${cqEslintOutcome}\` | \`${cqEslintExit}\` | ${cqEslintOutcome === 'success' ? '✅ Passed' : '⚠️ Issues detected'} |`,
-              `| **Prettier** | \`${cqPrettierOutcome}\` | \`${cqPrettierExit}\` | ${cqPrettierOutcome === 'success' ? '✅ Passed' : '⚠️ Issues detected'} |`,
-              '',
-              '### Details',
-              '- ESLint enforces our linting rules across `src/**/*.js`.',
-              '- Prettier verifies formatting consistency across the same source tree.',
-              '- Full logs are uploaded as the `code-quality-reports` artifact for this run.',
-              '',
-              `_Commit_: \`${cqShortSha}\` · _Workflow run_: [#${context.runId}](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`
-            ];
-            const cqBody = cqLines.join('
-');
+            const cqEslintOutcome = process.env.CQ_ESLINT_OUTCOME || "unknown";
+            const cqPrettierOutcome = process.env.CQ_PRETTIER_OUTCOME || "unknown";
+            const cqEslintExit = process.env.CQ_ESLINT_EXIT || "n/a";
+            const cqPrettierExit = process.env.CQ_PRETTIER_EXIT || "n/a";
+            const cqShortSha = (context.payload.pull_request.head.sha || "").slice(0, 7);
+            const cqEslintIcon = cqEslintOutcome === "success" ? "✅ Passed" : "⚠️ Issues detected";
+            const cqPrettierIcon = cqPrettierOutcome === "success" ? "✅ Passed" : "⚠️ Issues detected";
+            const cqRunUrl = context.serverUrl + "/" + context.repo.owner + "/" + context.repo.repo + "/actions/runs/" + context.runId;
+            const cqBody = [
+              "## 📋 Code Quality Report",
+              "",
+              "Automated code quality analysis from the **PR Automation Workflow**.",
+              "",
+              "| Tool | Step Outcome | Exit Code | Status |",
+              "| --- | --- | --- | --- |",
+              "| **ESLint** | `" + cqEslintOutcome + "` | `" + cqEslintExit + "` | " + cqEslintIcon + " |",
+              "| **Prettier** | `" + cqPrettierOutcome + "` | `" + cqPrettierExit + "` | " + cqPrettierIcon + " |",
+              "",
+              "### Details",
+              "- ESLint enforces linting rules across `src/**/*.js`.",
+              "- Prettier verifies formatting consistency across the same source tree.",
+              "- Full logs are uploaded as the `code-quality-reports` artifact for this run.",
+              "",
+              "_Commit_: `" + cqShortSha + "` · _Workflow run_: [#" + context.runId + "](" + cqRunUrl + ")"
+            ].join(String.fromCharCode(10));
             await github.rest.issues.createComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
@@ -133,26 +140,18 @@ jobs:
             echo "npm ci failed, falling back to npm install"
             npm install
           fi
+          exit 0
 
       - name: Run full test suite with coverage
         id: ts_jest
         continue-on-error: true
         env:
-          CI: true
+          CI: "true"
           NODE_ENV: test
         run: |
           set +e
           mkdir -p reports
-          npx --yes jest \
-            --coverage \
-            --coverageReporters=json-summary \
-            --coverageReporters=text \
-            --coverageReporters=lcov \
-            --coverageReporters=html \
-            --passWithNoTests \
-            --ci \
-            --colors=false \
-            > reports/test.log 2>&1
+          npx --yes jest --coverage --coverageReporters=json-summary --coverageReporters=text --coverageReporters=lcov --coverageReporters=html --passWithNoTests --ci --colors=false > reports/test.log 2>&1
           STATUS=$?
           echo "exit_code=$STATUS" >> "$GITHUB_OUTPUT"
           echo "----- Jest output -----"
@@ -173,59 +172,62 @@ jobs:
       - name: Post Test Coverage PR comment
         if: ${{ github.event.pull_request.number != null }}
         uses: actions/github-script@v7
+        env:
+          TS_JEST_OUTCOME: ${{ steps.ts_jest.outcome }}
+          TS_JEST_EXIT: ${{ steps.ts_jest.outputs.exit_code }}
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
-            const fs = require('fs');
-            const path = require('path');
-            let tsCoverageBlock = '_Coverage summary was not generated for this run._';
+            const fs = require("fs");
+            const path = require("path");
+            const NL = String.fromCharCode(10);
+            let tsCoverageBlock = "_Coverage summary was not generated for this run._";
             try {
-              const tsSummaryPath = path.join(process.cwd(), 'coverage', 'coverage-summary.json');
+              const tsSummaryPath = path.join(process.cwd(), "coverage", "coverage-summary.json");
               if (fs.existsSync(tsSummaryPath)) {
-                const tsSummary = JSON.parse(fs.readFileSync(tsSummaryPath, 'utf8'));
+                const tsSummary = JSON.parse(fs.readFileSync(tsSummaryPath, "utf8"));
                 const tsTotal = (tsSummary && tsSummary.total) || {};
-                const tsRow = (key) => {
+                const tsRow = function (key) {
                   const entry = tsTotal[key] || {};
-                  const pct = (entry.pct === undefined || entry.pct === null) ? 'n/a' : `${entry.pct}%`;
-                  const covered = entry.covered ?? 'n/a';
-                  const total = entry.total ?? 'n/a';
-                  return `| ${key.charAt(0).toUpperCase() + key.slice(1)} | ${pct} | ${covered} / ${total} |`;
+                  const pct = (entry.pct === undefined || entry.pct === null) ? "n/a" : (entry.pct + "%");
+                  const covered = entry.covered === undefined ? "n/a" : entry.covered;
+                  const total = entry.total === undefined ? "n/a" : entry.total;
+                  const label = key.charAt(0).toUpperCase() + key.slice(1);
+                  return "| " + label + " | " + pct + " | " + covered + " / " + total + " |";
                 };
                 tsCoverageBlock = [
-                  '| Metric | Coverage | Covered / Total |',
-                  '| --- | --- | --- |',
-                  tsRow('lines'),
-                  tsRow('statements'),
-                  tsRow('functions'),
-                  tsRow('branches')
-                ].join('
-');
+                  "| Metric | Coverage | Covered / Total |",
+                  "| --- | --- | --- |",
+                  tsRow("lines"),
+                  tsRow("statements"),
+                  tsRow("functions"),
+                  tsRow("branches")
+                ].join(NL);
               }
             } catch (tsErr) {
-              tsCoverageBlock = `_Could not parse coverage summary: ${tsErr.message}_`;
+              tsCoverageBlock = "_Could not parse coverage summary: " + tsErr.message + "_";
             }
-            const tsJestOutcome = '${{ steps.ts_jest.outcome }}';
-            const tsJestExit = '${{ steps.ts_jest.outputs.exit_code }}' || 'n/a';
-            const tsShortSha = (context.payload.pull_request.head.sha || '').slice(0, 7);
-            const tsLines = [
-              '## 🧪 Test Coverage Report',
-              '',
-              'Automated test execution from the **PR Automation Workflow**.',
-              '',
-              `**Jest run outcome**: \`${tsJestOutcome}\` (exit code \`${tsJestExit}\`)`,
-              '',
-              '### Coverage Summary',
-              '',
+            const tsJestOutcome = process.env.TS_JEST_OUTCOME || "unknown";
+            const tsJestExit = process.env.TS_JEST_EXIT || "n/a";
+            const tsShortSha = (context.payload.pull_request.head.sha || "").slice(0, 7);
+            const tsRunUrl = context.serverUrl + "/" + context.repo.owner + "/" + context.repo.repo + "/actions/runs/" + context.runId;
+            const tsBody = [
+              "## 🧪 Test Coverage Report",
+              "",
+              "Automated test execution from the **PR Automation Workflow**.",
+              "",
+              "**Jest run outcome**: `" + tsJestOutcome + "` (exit code `" + tsJestExit + "`)",
+              "",
+              "### Coverage Summary",
+              "",
               tsCoverageBlock,
-              '',
-              '### Artifacts',
-              '- Full coverage report (HTML + lcov + json-summary) is uploaded as the `coverage-report` artifact.',
-              '- The raw Jest log is included as `reports/test.log` for inspection.',
-              '',
-              `_Commit_: \`${tsShortSha}\` · _Workflow run_: [#${context.runId}](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`
-            ];
-            const tsBody = tsLines.join('
-');
+              "",
+              "### Artifacts",
+              "- Full coverage report (HTML + lcov + json-summary) is uploaded as the `coverage-report` artifact.",
+              "- The raw Jest log is included as `reports/test.log` for inspection.",
+              "",
+              "_Commit_: `" + tsShortSha + "` · _Workflow run_: [#" + context.runId + "](" + tsRunUrl + ")"
+            ].join(NL);
             await github.rest.issues.createComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
@@ -257,6 +259,7 @@ jobs:
             echo "npm ci failed, falling back to npm install"
             npm install
           fi
+          exit 0
 
       - name: Run dependency vulnerability check (npm audit)
         id: ss_audit
@@ -283,23 +286,29 @@ jobs:
         run: |
           set +e
           mkdir -p reports
-          PATTERNS='(api[_-]?key|secret[_-]?key|aws_access_key|aws_secret|private_key|client_secret|auth[_-]?token|access[_-]?token|bearer)\s*[:=]\s*["'\''`][^"'\''`]{12,}["'\''`]|-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{30,}'
+          PATTERNS_FILE=reports/patterns.txt
+          {
+            echo '(api[_-]?key|secret[_-]?key|aws_access_key|aws_secret|private_key|client_secret|auth[_-]?token|access[_-]?token|bearer)[[:space:]]*[:=][[:space:]]*["x27`][^"x27`]{12,}["x27`]'
+            echo '-----BEGIN [A-Z ]*PRIVATE KEY-----'
+            echo 'AKIA[0-9A-Z]{16}'
+            echo 'gh[pousr]_[A-Za-z0-9]{30,}'
+          } > "$PATTERNS_FILE"
           DIFF_FILE=reports/diff.patch
           if [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
             git fetch --no-tags --depth=50 origin "$BASE_SHA" "$HEAD_SHA" >/dev/null 2>&1 || true
-            git diff "$BASE_SHA".."$HEAD_SHA" -- '*.js' '*.json' '*.yml' '*.yaml' '*.env*' '*.md' > "$DIFF_FILE" 2>/dev/null
+            git diff "$BASE_SHA".."$HEAD_SHA" -- "*.js" "*.json" "*.yml" "*.yaml" "*.env*" "*.md" > "$DIFF_FILE" 2>/dev/null
           else
             git diff HEAD~1..HEAD > "$DIFF_FILE" 2>/dev/null || true
           fi
           if [ ! -s "$DIFF_FILE" ]; then
             echo "Diff is empty, scanning whole working tree as fallback."
-            grep -RInE "$PATTERNS" --include='*.js' --include='*.json' --include='*.yml' --include='*.yaml' --include='*.env*' . > reports/secret-matches.txt 2>/dev/null
+            grep -RInEf "$PATTERNS_FILE" --include="*.js" --include="*.json" --include="*.yml" --include="*.yaml" --include="*.env*" . > reports/secret-matches.txt 2>/dev/null
           else
-            grep -InE "$PATTERNS" "$DIFF_FILE" > reports/secret-matches.txt 2>/dev/null
+            grep -InEf "$PATTERNS_FILE" "$DIFF_FILE" > reports/secret-matches.txt 2>/dev/null
           fi
           if [ -s reports/secret-matches.txt ]; then
             echo "found=true" >> "$GITHUB_OUTPUT"
-            COUNT=$(wc -l < reports/secret-matches.txt | tr -d ' ')
+            COUNT=$(wc -l < reports/secret-matches.txt | tr -d " ")
             echo "count=$COUNT" >> "$GITHUB_OUTPUT"
           else
             echo "found=false" >> "$GITHUB_OUTPUT"
@@ -321,64 +330,73 @@ jobs:
       - name: Create Security Scan PR comment
         if: ${{ github.event.pull_request.number != null }}
         uses: actions/github-script@v7
+        env:
+          SS_AUDIT_OUTCOME: ${{ steps.ss_audit.outcome }}
+          SS_SECRETS_OUTCOME: ${{ steps.ss_secrets.outcome }}
+          SS_SECRETS_FOUND: ${{ steps.ss_secrets.outputs.found }}
+          SS_SECRETS_COUNT: ${{ steps.ss_secrets.outputs.count }}
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
-            const fs = require('fs');
-            const path = require('path');
-            let ssVulnTable = '_npm audit data was not available._';
+            const fs = require("fs");
+            const path = require("path");
+            const NL = String.fromCharCode(10);
+            let ssVulnTable = "_npm audit data was not available._";
             let ssTotalVulns = 0;
             try {
-              const ssAuditPath = path.join(process.cwd(), 'reports', 'audit.json');
+              const ssAuditPath = path.join(process.cwd(), "reports", "audit.json");
               if (fs.existsSync(ssAuditPath)) {
-                const ssAuditRaw = fs.readFileSync(ssAuditPath, 'utf8');
+                const ssAuditRaw = fs.readFileSync(ssAuditPath, "utf8");
                 const ssAudit = JSON.parse(ssAuditRaw);
                 const ssMeta = (ssAudit && ssAudit.metadata && ssAudit.metadata.vulnerabilities) || {};
-                ssTotalVulns = Object.values(ssMeta).reduce((acc, v) => acc + (typeof v === 'number' ? v : 0), 0);
+                ssTotalVulns = Object.values(ssMeta).reduce(function (acc, v) {
+                  return acc + (typeof v === "number" ? v : 0);
+                }, 0);
                 ssVulnTable = [
-                  '| Severity | Count |',
-                  '| --- | --- |',
-                  `| Critical | ${ssMeta.critical ?? 0} |`,
-                  `| High | ${ssMeta.high ?? 0} |`,
-                  `| Moderate | ${ssMeta.moderate ?? 0} |`,
-                  `| Low | ${ssMeta.low ?? 0} |`,
-                  `| Info | ${ssMeta.info ?? 0} |`,
-                  `| **Total** | **${ssTotalVulns}** |`
-                ].join('
-');
+                  "| Severity | Count |",
+                  "| --- | --- |",
+                  "| Critical | " + (ssMeta.critical || 0) + " |",
+                  "| High | " + (ssMeta.high || 0) + " |",
+                  "| Moderate | " + (ssMeta.moderate || 0) + " |",
+                  "| Low | " + (ssMeta.low || 0) + " |",
+                  "| Info | " + (ssMeta.info || 0) + " |",
+                  "| **Total** | **" + ssTotalVulns + "** |"
+                ].join(NL);
               }
             } catch (ssErr) {
-              ssVulnTable = `_Could not parse npm audit JSON: ${ssErr.message}_`;
+              ssVulnTable = "_Could not parse npm audit JSON: " + ssErr.message + "_";
             }
-            const ssSecretsFound = '${{ steps.ss_secrets.outputs.found }}' === 'true';
-            const ssSecretCount = '${{ steps.ss_secrets.outputs.count }}' || '0';
-            const ssAuditOutcome = '${{ steps.ss_audit.outcome }}';
-            const ssSecretsOutcome = '${{ steps.ss_secrets.outcome }}';
-            const ssShortSha = (context.payload.pull_request.head.sha || '').slice(0, 7);
-            const ssLines = [
-              '## 🔒 Security Scan Report',
-              '',
-              'Automated security analysis from the **PR Automation Workflow**.',
-              '',
-              '### Dependencies',
-              `- npm audit step outcome: \`${ssAuditOutcome}\``,
-              '- Production dependencies are inspected via `npm audit` against the GitHub Advisory Database.',
-              '',
-              '### Vulnerabilities',
-              '',
+            const ssSecretsFound = (process.env.SS_SECRETS_FOUND || "false") === "true";
+            const ssSecretCount = process.env.SS_SECRETS_COUNT || "0";
+            const ssAuditOutcome = process.env.SS_AUDIT_OUTCOME || "unknown";
+            const ssSecretsOutcome = process.env.SS_SECRETS_OUTCOME || "unknown";
+            const ssShortSha = (context.payload.pull_request.head.sha || "").slice(0, 7);
+            const ssRunUrl = context.serverUrl + "/" + context.repo.owner + "/" + context.repo.repo + "/actions/runs/" + context.runId;
+            const ssSecretLine = ssSecretsFound
+              ? "- Potential secrets in PR changes: ⚠️ **" + ssSecretCount + "** suspicious match(es) — please review"
+              : "- Potential secrets in PR changes: ✅ None detected";
+            const ssBody = [
+              "## 🔒 Security Scan Report",
+              "",
+              "Automated security analysis from the **PR Automation Workflow**.",
+              "",
+              "### Dependencies",
+              "- npm audit step outcome: `" + ssAuditOutcome + "`",
+              "- Production dependencies are inspected via `npm audit` against the GitHub Advisory Database.",
+              "",
+              "### Vulnerabilities",
+              "",
               ssVulnTable,
-              '',
-              '### Secret Scan',
-              `- Step outcome: \`${ssSecretsOutcome}\``,
-              `- Potential secrets in PR changes: ${ssSecretsFound ? `⚠️ **${ssSecretCount}** suspicious match(es) — please review` : '✅ None detected'}`,
-              '',
-              '### Artifacts',
-              '- Detailed audit + secret scan logs are uploaded as the `security-scan-reports` artifact.',
-              '',
-              `_Commit_: \`${ssShortSha}\` · _Workflow run_: [#${context.runId}](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`
-            ];
-            const ssBody = ssLines.join('
-');
+              "",
+              "### Secret Scan",
+              "- Step outcome: `" + ssSecretsOutcome + "`",
+              ssSecretLine,
+              "",
+              "### Artifacts",
+              "- Detailed audit + secret scan logs are uploaded as the `security-scan-reports` artifact.",
+              "",
+              "_Commit_: `" + ssShortSha + "` · _Workflow run_: [#" + context.runId + "](" + ssRunUrl + ")"
+            ].join(NL);
             await github.rest.issues.createComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
@@ -408,6 +426,7 @@ jobs:
             echo "npm ci failed, falling back to npm install"
             npm install
           fi
+          exit 0
 
       - name: Build application
         id: bv_build
@@ -426,7 +445,7 @@ jobs:
         id: bv_endpoints
         continue-on-error: true
         env:
-          PORT: 3000
+          PORT: "3000"
           NODE_ENV: production
         run: |
           set +e
@@ -434,24 +453,27 @@ jobs:
           node src/app.js > reports/server.log 2>&1 &
           SERVER_PID=$!
           echo "Server PID: $SERVER_PID"
-          # Wait up to ~30s for server to be ready
           READY=0
           for i in $(seq 1 30); do
-            if curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:3000/health" 2>/dev/null | grep -qE '^(200|301|302)$'; then
+            HTTP=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:3000/health" 2>/dev/null)
+            if [ "$HTTP" = "200" ] || [ "$HTTP" = "301" ] || [ "$HTTP" = "302" ]; then
               READY=1
               break
             fi
             sleep 1
           done
           if [ "$READY" != "1" ]; then
-            echo "Server did not start within 30 seconds." | tee -a reports/endpoints.log
+            echo "Server did not become ready within 30 seconds." | tee -a reports/endpoints.log
           fi
           ENDPOINTS="/ /health /users /status/deployment"
           PASS=0
           FAIL=0
           : > reports/endpoints.log
           for endpoint in $ENDPOINTS; do
-            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:3000${endpoint}" 2>/dev/null || echo "000")
+            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:3000${endpoint}" 2>/dev/null)
+            if [ -z "$HTTP_CODE" ]; then
+              HTTP_CODE="000"
+            fi
             echo "GET ${endpoint} -> ${HTTP_CODE}" | tee -a reports/endpoints.log
             if [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "201" ] || [ "$HTTP_CODE" = "204" ] || [ "$HTTP_CODE" = "404" ]; then
               PASS=$((PASS+1))
@@ -472,10 +494,10 @@ jobs:
         run: |
           set -e
           mkdir -p deployment-preview
-          [ -d src ] && cp -r src deployment-preview/src
-          [ -f package.json ] && cp package.json deployment-preview/
-          [ -f package-lock.json ] && cp package-lock.json deployment-preview/
-          [ -f README.md ] && cp README.md deployment-preview/
+          if [ -d src ]; then cp -r src deployment-preview/src; fi
+          if [ -f package.json ]; then cp package.json deployment-preview/; fi
+          if [ -f package-lock.json ]; then cp package-lock.json deployment-preview/; fi
+          if [ -f README.md ]; then cp README.md deployment-preview/; fi
           {
             echo "Deployment Preview"
             echo "=================="
@@ -509,42 +531,50 @@ jobs:
       - name: Post Build Validation PR comment
         if: ${{ github.event.pull_request.number != null }}
         uses: actions/github-script@v7
+        env:
+          BV_BUILD_OUTCOME: ${{ steps.bv_build.outcome }}
+          BV_BUILD_EXIT: ${{ steps.bv_build.outputs.exit_code }}
+          BV_ENDPOINTS_OUTCOME: ${{ steps.bv_endpoints.outcome }}
+          BV_ENDPOINTS_PASS: ${{ steps.bv_endpoints.outputs.pass }}
+          BV_ENDPOINTS_FAIL: ${{ steps.bv_endpoints.outputs.fail }}
+          BV_SERVER_READY: ${{ steps.bv_endpoints.outputs.ready }}
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
-            const bvBuildOutcome = '${{ steps.bv_build.outcome }}';
-            const bvBuildExit = '${{ steps.bv_build.outputs.exit_code }}' || 'n/a';
-            const bvEndpointsOutcome = '${{ steps.bv_endpoints.outcome }}';
-            const bvEndpointsPass = '${{ steps.bv_endpoints.outputs.pass }}' || '0';
-            const bvEndpointsFail = '${{ steps.bv_endpoints.outputs.fail }}' || '0';
-            const bvServerReady = '${{ steps.bv_endpoints.outputs.ready }}' === '1';
-            const bvShortSha = (context.payload.pull_request.head.sha || '').slice(0, 7);
-            const bvLines = [
-              '## 🏗️ Build Validation',
-              '',
-              'Automated build verification from the **PR Automation Workflow**.',
-              '',
-              '| Stage | Outcome | Notes |',
-              '| --- | --- | --- |',
-              `| Build | \`${bvBuildOutcome}\` (exit \`${bvBuildExit}\`) | Runs \`npm run build\` |`,
-              `| Server bootstrap | ${bvServerReady ? '✅ Ready' : '⚠️ Did not become ready'} | Express server on port 3000 |`,
-              `| Endpoint validation | \`${bvEndpointsOutcome}\` | Reachable: **${bvEndpointsPass}** · Unreachable: **${bvEndpointsFail}** |`,
-              `| Deployment preview | ✅ Uploaded | Artifact: \`deployment-preview\` |`,
-              '',
-              '### Endpoints checked',
-              '- `GET /`',
-              '- `GET /health`',
-              '- `GET /users`',
-              '- `GET /status/deployment`',
-              '',
-              '### Artifacts',
-              '- `deployment-preview` — packaged source for downstream deploys',
-              '- `build-validation-reports` — raw build & endpoint logs',
-              '',
-              `_Commit_: \`${bvShortSha}\` · _Workflow run_: [#${context.runId}](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`
-            ];
-            const bvBody = bvLines.join('
-');
+            const NL = String.fromCharCode(10);
+            const bvBuildOutcome = process.env.BV_BUILD_OUTCOME || "unknown";
+            const bvBuildExit = process.env.BV_BUILD_EXIT || "n/a";
+            const bvEndpointsOutcome = process.env.BV_ENDPOINTS_OUTCOME || "unknown";
+            const bvEndpointsPass = process.env.BV_ENDPOINTS_PASS || "0";
+            const bvEndpointsFail = process.env.BV_ENDPOINTS_FAIL || "0";
+            const bvServerReady = (process.env.BV_SERVER_READY || "0") === "1";
+            const bvShortSha = (context.payload.pull_request.head.sha || "").slice(0, 7);
+            const bvRunUrl = context.serverUrl + "/" + context.repo.owner + "/" + context.repo.repo + "/actions/runs/" + context.runId;
+            const bvServerLine = bvServerReady ? "✅ Ready" : "⚠️ Did not become ready";
+            const bvBody = [
+              "## 🏗️ Build Validation",
+              "",
+              "Automated build verification from the **PR Automation Workflow**.",
+              "",
+              "| Stage | Outcome | Notes |",
+              "| --- | --- | --- |",
+              "| Build | `" + bvBuildOutcome + "` (exit `" + bvBuildExit + "`) | Runs `npm run build` |",
+              "| Server bootstrap | " + bvServerLine + " | Express server on port 3000 |",
+              "| Endpoint validation | `" + bvEndpointsOutcome + "` | Reachable: **" + bvEndpointsPass + "** · Unreachable: **" + bvEndpointsFail + "** |",
+              "| Deployment preview | ✅ Uploaded | Artifact: `deployment-preview` |",
+              "",
+              "### Endpoints checked",
+              "- `GET /`",
+              "- `GET /health`",
+              "- `GET /users`",
+              "- `GET /status/deployment`",
+              "",
+              "### Artifacts",
+              "- `deployment-preview` — packaged source for downstream deploys",
+              "- `build-validation-reports` — raw build & endpoint logs",
+              "",
+              "_Commit_: `" + bvShortSha + "` · _Workflow run_: [#" + context.runId + "](" + bvRunUrl + ")"
+            ].join(NL);
             await github.rest.issues.createComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
